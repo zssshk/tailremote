@@ -42,6 +42,36 @@
         window.__trStatusFetch.catch(() => {});
       }
     </script>
+    <script>
+    // Wait for ICE gathering before the offer is sent: without candidate lines in
+    // the SDP the host never learns the viewer's addresses, so it cannot create
+    // TURN permissions for them and the relayed path stays dead.
+    (function(){
+      try{
+        var P = window.RTCPeerConnection && window.RTCPeerConnection.prototype;
+        if(!P || P.__gatherWait) return;
+        P.__gatherWait = true;
+        var orig = P.setLocalDescription;
+        P.setLocalDescription = function(desc){
+          var pc = this;
+          return orig.call(pc, desc).then(function(){
+            if(pc.iceGatheringState === 'complete') return;
+            return new Promise(function(resolve){
+              var done = false;
+              var finish = function(){
+                if(done) return; done = true;
+                pc.removeEventListener('icegatheringstatechange', onch);
+                resolve();
+              };
+              var onch = function(){ if(pc.iceGatheringState === 'complete') finish(); };
+              pc.addEventListener('icegatheringstatechange', onch);
+              setTimeout(finish, 2500);
+            });
+          });
+        };
+      }catch(e){}
+    })();
+    </script>
     <script type="module" src="/app.js"></script>
   </head>
   <body class="view-mode">
