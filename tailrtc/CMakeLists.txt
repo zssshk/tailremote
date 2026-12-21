@@ -72,6 +72,7 @@ set(TAILRTC_SOURCES
     src/sdp.c
     src/sdp_answer.c
     src/ice_stun.c
+    src/turn.c
     src/srtp_wrap.c
     src/rtp_rtcp.c
     src/bwe.c

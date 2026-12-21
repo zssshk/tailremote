@@ -173,6 +173,8 @@ typedef struct tailrtc_sdp_answer_params_s {
     uint16_t local_port;
     const char *const *host_ips;
     size_t host_ip_count;
+    const char *relay_ip;      /* optional TURN relay candidate */
+    uint16_t relay_port;
 } tailrtc_sdp_answer_params_t;
 
 int tailrtc_sdp_parse_offer(const char *sdp, tailrtc_sdp_offer_t *out);
@@ -477,6 +479,35 @@ typedef struct tailrtc_pending_peer_s {
     int verified;
 } tailrtc_pending_peer_t;
 
+/* TURN (RFC 5766) allocation state - answerer side relay candidate (turn.c) */
+#ifndef TAILRTC_TURN_MAX_PEER_PERMS
+#define TAILRTC_TURN_MAX_PEER_PERMS 24u
+#endif
+typedef struct tailrtc_turn_perm_s {
+    struct sockaddr_storage addr;
+    int used;
+    uint64_t created_ms;
+} tailrtc_turn_perm_t;
+
+typedef struct tailrtc_turn_s {
+    int configured;
+    int active;
+    int server_resolved;
+    struct sockaddr_storage server;
+    socklen_t server_len;
+    char username[128];
+    char password[128];
+    char realm[96];
+    char nonce[96];
+    int have_cred;
+    char relay_ip[64];
+    uint16_t relay_port;
+    uint32_t lifetime_s;
+    uint64_t alloc_ms;
+    uint64_t last_perm_ms;
+    tailrtc_turn_perm_t perms[TAILRTC_TURN_MAX_PEER_PERMS];
+} tailrtc_turn_t;
+
 typedef struct tailrtc_audio_slot_s {
     _Alignas(4) uint8_t data[TAILRTC_AUDIO_SLOT_MAX];
     uint16_t len;
@@ -534,6 +565,7 @@ struct tailrtc_s {
     int remote_nominated;
     tailrtc_pending_peer_t pending_peers[TAILRTC_MAX_PENDING_PEERS];
     size_t pending_peer_count;
+    tailrtc_turn_t turn;
     int dtls_rx_seen;
     uint64_t last_consent_ms;
 
@@ -639,6 +671,20 @@ int tailrtc_hmac_sha256(const uint8_t *key, size_t key_len,
 /* Core session resources (tailrtc.c) */
 void tailrtc_free_resources(tailrtc_t *rtc);
 
+/* TURN relay client (turn.c) */
+void tailrtc_turn_reset(tailrtc_t *rtc);
+int tailrtc_turn_configure(tailrtc_t *rtc, const char *server, const char *user, const char *pass);
+int tailrtc_turn_allocate(tailrtc_t *rtc);
+int tailrtc_turn_active(const tailrtc_t *rtc);
+int tailrtc_turn_send_indication(tailrtc_t *rtc, const struct sockaddr_storage *peer,
+                                 socklen_t peer_len,
+                                 const uint8_t *data, size_t len);
+int tailrtc_turn_handle_packet(tailrtc_t *rtc, const uint8_t *pkt, size_t pkt_len,
+                               struct sockaddr_storage *peer_out, socklen_t *peer_len_out,
+                               const uint8_t **data_out, size_t *data_len_out);
+int tailrtc_turn_track_peer(tailrtc_t *rtc, const struct sockaddr_storage *peer);
+void tailrtc_turn_tick(tailrtc_t *rtc, uint64_t now_ms);
+
 /* Transport & I/O loop (tailrtc_transport.c) */
 int tailrtc_is_tailscale_sockaddr(const struct sockaddr_storage *ss);
 int tailrtc_normalize_peer_addr(const tailrtc_t *rtc,
@@ -656,6 +702,8 @@ int tailrtc_fire_request_keyframe(tailrtc_t *rtc);
 uint32_t tailrtc_video_frame_packet_count(const tailrtc_rtp_sender_t *sender,
                                           const tailrtc_video_frame_t *frame);
 int tailrtc_transport_start_io(tailrtc_t *rtc);
+ssize_t tailrtc_send_peer(tailrtc_t *rtc, const uint8_t *buf, size_t len,
+                          const struct sockaddr_storage *dest, socklen_t dest_len);
 
 /* Media TX/RX, pacer, NACK/RTX, RTCP (tailrtc_media.c) */
 int tailrtc_maybe_send_rtcp_sr(tailrtc_t *rtc);

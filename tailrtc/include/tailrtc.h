@@ -128,6 +128,14 @@ int tailrtc_handle_offer(tailrtc_t *rtc,
                          size_t answer_cap);
 
 /*
+ * Configures a TURN server (UDP, long-term credential) used to advertise a
+ * relay ICE candidate from the answerer. Call before tailrtc_handle_offer().
+ * server may be "turn:host:port?transport=udp" or "host:port".
+ * Returns 0 on success.
+ */
+int tailrtc_set_turn(tailrtc_t *rtc, const char *server, const char *username, const char *password);
+
+/*
  * Renegotiates an updated SDP Offer on an existing session (e.g., late audio enable)
  * without resetting ICE, DTLS, SRTP, SCTP, or video state.
  * Returns 0 on success, negative error code on failure.

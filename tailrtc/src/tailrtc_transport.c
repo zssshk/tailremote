@@ -103,6 +103,7 @@ static int set_active_peer(tailrtc_t *rtc, const struct sockaddr_storage *peer, 
         return -1;
     }
     if (atomic_load_explicit(&rtc->tailscale_only, memory_order_acquire) &&
+        !rtc->turn.active &&
         !tailrtc_is_tailscale_sockaddr(peer)) {
         return -1;
     }
@@ -138,7 +139,9 @@ static void remove_pending_peer(tailrtc_t *rtc, size_t idx)
 static int add_pending_peer(tailrtc_t *rtc, const struct sockaddr_storage *peer, socklen_t peer_len)
 {
     if (!rtc || !peer || peer_len == 0) return -1;
-    if (atomic_load_explicit(&rtc->tailscale_only, memory_order_acquire) && !tailrtc_is_tailscale_sockaddr(peer)) return -1;
+    if (atomic_load_explicit(&rtc->tailscale_only, memory_order_acquire) &&
+        !rtc->turn.active &&
+        !tailrtc_is_tailscale_sockaddr(peer)) return -1;
     int idx = find_pending_peer(rtc, peer);
     if (idx >= 0) { rtc->pending_peers[idx].len = peer_len; return idx; }
     if (rtc->pending_peer_count >= TAILRTC_MAX_PENDING_PEERS) {
@@ -183,15 +186,13 @@ int tailrtc_dtls_udp_send_cb(void *ctx, const uint8_t *buf, size_t len)
     if (!rtc || !rtc->has_remote_addr || !tailrtc_sock_is_valid(rtc->sock)) {
         return -1;
     }
-    ssize_t n = tailrtc_sendto(rtc->sock, buf, len, 0,
-                               (const struct sockaddr *)&rtc->remote_addr,
-                               rtc->remote_addr_len);
+    ssize_t n = tailrtc_send_peer(rtc, buf, len, &rtc->remote_addr, rtc->remote_addr_len);
     if (!rtc->local_is_dtls_server && !rtc->dtls_rx_seen &&
         !atomic_load_explicit(&rtc->dtls_connected, memory_order_acquire)) {
         for (size_t i = 0; i < rtc->pending_peer_count; i++) {
             if (rtc->pending_peers[i].verified) {
-                (void)tailrtc_sendto(rtc->sock, buf, len, 0,
-                    (const struct sockaddr *)&rtc->pending_peers[i].addr, rtc->pending_peers[i].len);
+                (void)tailrtc_send_peer(rtc, buf, len,
+                    &rtc->pending_peers[i].addr, rtc->pending_peers[i].len);
             }
         }
     }
@@ -341,9 +342,23 @@ static void on_dtls_completed(tailrtc_t *rtc, tailrtc_srtp_keys_t *keys)
     fire_cb_void(rtc, rtc->config.on_connected);
 }
 
+ssize_t tailrtc_send_peer(tailrtc_t *rtc, const uint8_t *buf, size_t len,
+                          const struct sockaddr_storage *dest, socklen_t dest_len)
+{
+    if (rtc->turn.active && dest && !tailrtc_is_tailscale_sockaddr(dest)) {
+        int rc = tailrtc_turn_send_indication(rtc, dest, dest_len, buf, len);
+        if (rc >= 0) {
+            return (ssize_t)rc;
+        }
+    }
+    return tailrtc_sendto(rtc->sock, buf, len, 0,
+                          (const struct sockaddr *)dest, dest_len);
+}
+
 static void send_stun_check_to(tailrtc_t *rtc, const struct sockaddr_storage *dest, socklen_t dest_len)
 {
     if (atomic_load_explicit(&rtc->tailscale_only, memory_order_acquire) &&
+        !rtc->turn.active &&
         !tailrtc_is_tailscale_sockaddr(dest)) {
         return;
     }
@@ -380,9 +395,7 @@ static void send_stun_check_to(tailrtc_t *rtc, const struct sockaddr_storage *de
         rtc->stun_tx_count++;
     }
 
-    (void)tailrtc_sendto(rtc->sock, req, (size_t)req_len, 0,
-                 (const struct sockaddr *)dest,
-                 dest_len);
+    (void)tailrtc_send_peer(rtc, req, (size_t)req_len, dest, dest_len);
 }
 
 static void send_outbound_stun_checks(tailrtc_t *rtc)
@@ -479,8 +492,7 @@ static int handle_rx_stun(tailrtc_t *rtc, const uint8_t *rx_buf, size_t n,
         rtc->stun_txs, rtc->stun_tx_count, stun_resp, sizeof(stun_resp),
         &is_req, &use_cand, &is_resp, &matched_tx_idx, &stun_err);
     if (rlen > 0) {
-        (void)tailrtc_sendto(rtc->sock, stun_resp, (size_t)rlen, 0,
-                             (const struct sockaddr *)from, from_len);
+        (void)tailrtc_send_peer(rtc, stun_resp, (size_t)rlen, from, from_len);
     }
     if (rlen < 0) return 0;
 
@@ -630,7 +642,42 @@ static void *io_thread_main(void *arg)
                     break;
                 }
 
+                if (rtc->turn.configured &&
+                    raw_from.ss_family == rtc->turn.server.ss_family &&
+                    tailrtc_sockaddr_eq((const struct sockaddr *)&raw_from,
+                                        (const struct sockaddr *)&rtc->turn.server)) {
+                    struct sockaddr_storage peer;
+                    memset(&peer, 0, sizeof(peer));
+                    socklen_t peer_len = 0;
+                    const uint8_t *payload = NULL;
+                    size_t payload_len = 0;
+                    if (tailrtc_turn_handle_packet(rtc, rx_buf, (size_t)n,
+                                                   &peer, &peer_len,
+                                                   &payload, &payload_len) != 1 ||
+                        !payload || payload_len == 0) {
+                        continue;
+                    }
+                    struct sockaddr_storage from;
+                    socklen_t from_len = 0;
+                    if (tailrtc_normalize_peer_addr(rtc, &peer, &from, &from_len) != 0) {
+                        continue;
+                    }
+                    (void)tailrtc_turn_track_peer(rtc, &from);
+                    tailrtc_pkt_kind_t kind = tailrtc_demux_packet(payload, payload_len);
+                    if (kind == TAILRTC_PKT_STUN) {
+                        if (handle_rx_stun(rtc, payload, payload_len, &from, from_len)) {
+                            break;
+                        }
+                    } else if (kind == TAILRTC_PKT_DTLS) {
+                        handle_rx_dtls(rtc, payload, payload_len, &from, from_len);
+                    } else if (kind == TAILRTC_PKT_RTCP) {
+                        tailrtc_handle_rtcp_packet(rtc, (uint8_t *)payload, payload_len);
+                    }
+                    continue;
+                }
+
                 if (atomic_load_explicit(&rtc->tailscale_only, memory_order_acquire) &&
+                    !rtc->turn.active &&
                     !tailrtc_is_tailscale_sockaddr(&raw_from)) {
                     continue;
                 }
@@ -659,6 +706,10 @@ static void *io_thread_main(void *arg)
         }
 
         uint64_t now = tailrtc_now_ms();
+
+        if (rtc->turn.active) {
+            tailrtc_turn_tick(rtc, now);
+        }
 
         /* RFC 7675 §5.1: 30-second STUN consent freshness — enforce BEFORE draining TX slab */
         if (atomic_load_explicit(&rtc->connected, memory_order_relaxed) &&

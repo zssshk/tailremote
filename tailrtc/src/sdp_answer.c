@@ -228,6 +228,17 @@ static int append_candidates_once(char *buf,
                 return -1;
             }
         }
+        if (params->relay_ip && params->relay_ip[0] != '\0' && params->relay_port != 0) {
+            uint32_t prio = 16776959u; /* type preference 0 (relay), local pref 65535, component 1 */
+            if (append_fmt(buf, cap, pos,
+                           "a=candidate:%zu 1 udp %u %s %u typ relay raddr 0.0.0.0 rport 0 generation 0\r\n",
+                           params->host_ip_count + 1u,
+                           (unsigned)prio,
+                           params->relay_ip,
+                           (unsigned)params->relay_port) != 0) {
+                return -1;
+            }
+        }
     }
     return append_fmt(buf, cap, pos, "a=end-of-candidates\r\n");
 }

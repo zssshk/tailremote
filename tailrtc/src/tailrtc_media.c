@@ -31,9 +31,7 @@ int tailrtc_maybe_send_rtcp_sr(tailrtc_t *rtc)
     if (sr_len > 0) {
         int rc = tailrtc_srtp_protect_rtcp(srtp, sr_buf, &sr_len, (int)sizeof(sr_buf));
         if (rc == 0) {
-            (void)tailrtc_sendto(rtc->sock, sr_buf, (size_t)sr_len, 0,
-                         (const struct sockaddr *)&rtc->remote_addr,
-                         rtc->remote_addr_len);
+            (void)tailrtc_send_peer(rtc, sr_buf, (size_t)sr_len, &rtc->remote_addr, rtc->remote_addr_len);
             tailrtc_mutex_lock(&rtc->stats_lock);
             rtc->rtcp_sr_sent++;
             tailrtc_mutex_unlock(&rtc->stats_lock);
@@ -52,9 +50,7 @@ int tailrtc_maybe_send_rtcp_sr(tailrtc_t *rtc)
                                                   sizeof(asr_buf));
         if (asr_len > 0 &&
             tailrtc_srtp_protect_rtcp(srtp, asr_buf, &asr_len, (int)sizeof(asr_buf)) == 0) {
-            (void)tailrtc_sendto(rtc->sock, asr_buf, (size_t)asr_len, 0,
-                         (const struct sockaddr *)&rtc->remote_addr,
-                         rtc->remote_addr_len);
+            (void)tailrtc_send_peer(rtc, asr_buf, (size_t)asr_len, &rtc->remote_addr, rtc->remote_addr_len);
             tailrtc_mutex_lock(&rtc->stats_lock);
             rtc->rtcp_sr_sent++;
             tailrtc_mutex_unlock(&rtc->stats_lock);
@@ -288,9 +284,7 @@ static void handle_nack_retransmissions(tailrtc_t *rtc,
         }
         rtc->rtx_seq = (uint16_t)(cand_rtx_seq + 1u);
 
-        ssize_t sent = tailrtc_sendto(rtc->sock, rtx_buf, (size_t)pkt_len, 0,
-                              (const struct sockaddr *)&rtc->remote_addr,
-                              rtc->remote_addr_len);
+        ssize_t sent = tailrtc_send_peer(rtc, rtx_buf, (size_t)pkt_len, &rtc->remote_addr, rtc->remote_addr_len);
         if (sent > 0) {
             if (has_twcc) {
                 rtc->twcc_seq = (uint16_t)(cand_twcc_seq + 1u);
@@ -445,9 +439,7 @@ void tailrtc_drain_audio_ring(tailrtc_t *rtc)
 
             int pkt_len = (int)(12u + pay_len);
             if (tailrtc_srtp_protect_rtp(srtp, pkt, &pkt_len, (int)sizeof(pkt)) == 0 && pkt_len > 0) {
-                ssize_t sent = tailrtc_sendto(rtc->sock, pkt, (size_t)pkt_len, 0,
-                                      (const struct sockaddr *)&rtc->remote_addr,
-                                      rtc->remote_addr_len);
+                ssize_t sent = tailrtc_send_peer(rtc, pkt, (size_t)pkt_len, &rtc->remote_addr, rtc->remote_addr_len);
                 if (sent > 0) {
                     rtc->audio_rtp_sender.packets_sent++;
                     rtc->audio_rtp_sender.octets_sent += (uint32_t)pay_len;
@@ -633,9 +625,7 @@ int tailrtc_drain_tx_slab(tailrtc_t *rtc)
             rtc->protected_slot_idx = idx;
         }
 
-        ssize_t sent = tailrtc_sendto(rtc->sock, slot->data, (size_t)slot->len, 0,
-                                      (const struct sockaddr *)&rtc->remote_addr,
-                                      rtc->remote_addr_len);
+        ssize_t sent = tailrtc_send_peer(rtc, slot->data, (size_t)slot->len, &rtc->remote_addr, rtc->remote_addr_len);
         if (sent < 0) {
 #if defined(_WIN32)
             int err = WSAGetLastError();

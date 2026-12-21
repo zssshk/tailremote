@@ -368,6 +368,15 @@ tailrtc_t *tailrtc_create(const tailrtc_config_t *config)
         }
     }
 
+    {
+        const char *ts = getenv("TAILREMOTE_TURN_URL");
+        const char *tu = getenv("TAILREMOTE_TURN_USER");
+        const char *tp = getenv("TAILREMOTE_TURN_PASS");
+        if (ts && ts[0] && tu && tu[0] && tp && tp[0]) {
+            (void)tailrtc_turn_configure(rtc, ts, tu, tp);
+        }
+    }
+
     return rtc;
 }
 
@@ -433,6 +442,17 @@ void tailrtc_set_prefer_h265_main10(tailrtc_t *rtc, int enabled)
     rtc->prefer_h265_main10 = enabled ? 1 : 0;
 }
 
+int tailrtc_set_turn(tailrtc_t *rtc, const char *server, const char *username, const char *password)
+{
+    if (!rtc || !server || !username || !password) {
+        return -1;
+    }
+    if (rtc->has_offer) {
+        return -2; /* must be configured before the offer is negotiated */
+    }
+    return tailrtc_turn_configure(rtc, server, username, password);
+}
+
 void tailrtc_set_tailscale_only(tailrtc_t *rtc, int enabled)
 {
     if (!rtc) {
@@ -483,6 +503,10 @@ static int generate_session_answer(const tailrtc_t *rtc,
     ap.local_port = rtc->local_port;
     ap.host_ips = host_ips;
     ap.host_ip_count = host_ip_count;
+    if (rtc->turn.active) {
+        ap.relay_ip = rtc->turn.relay_ip;
+        ap.relay_port = rtc->turn.relay_port;
+    }
     return tailrtc_sdp_generate_answer(&ap, answer_buf, answer_cap);
 }
 
@@ -538,7 +562,7 @@ int tailrtc_handle_offer(tailrtc_t *rtc,
         } else {
             continue;
         }
-        if (tailscale_only && !tailrtc_is_tailscale_sockaddr(&raw)) {
+        if (tailscale_only && !rtc->turn.configured && !tailrtc_is_tailscale_sockaddr(&raw)) {
             continue;
         }
         struct sockaddr_storage norm;
@@ -611,6 +635,10 @@ int tailrtc_handle_offer(tailrtc_t *rtc,
             rtc->sctp = NULL;
         }
         return -4;
+    }
+
+    if (rtc->turn.configured) {
+        (void)tailrtc_turn_allocate(rtc);
     }
 
     if (generate_session_answer(rtc, &rtc->offer, audio_enabled,
