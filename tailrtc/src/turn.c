@@ -567,33 +567,66 @@ static int turn_perm_add(tailrtc_t *rtc, const struct sockaddr_storage *peer_ip,
 }
 
 /* Send CreatePermission for the given peer IPs (up to 4 per transaction). */
+static int turn_same_ip(const struct sockaddr_storage *a, const struct sockaddr_storage *b)
+{
+    uint32_t a4 = 0, b4 = 0;
+    if (a->ss_family == AF_INET) {
+        memcpy(&a4, &((const struct sockaddr_in *)a)->sin_addr, 4);
+    } else if (a->ss_family == AF_INET6 &&
+               IN6_IS_ADDR_V4MAPPED(&((const struct sockaddr_in6 *)a)->sin6_addr)) {
+        memcpy(&a4, ((const struct sockaddr_in6 *)a)->sin6_addr.s6_addr + 12, 4);
+    } else {
+        a4 = 0;
+    }
+    if (b->ss_family == AF_INET) {
+        memcpy(&b4, &((const struct sockaddr_in *)b)->sin_addr, 4);
+    } else if (b->ss_family == AF_INET6 &&
+               IN6_IS_ADDR_V4MAPPED(&((const struct sockaddr_in6 *)b)->sin6_addr)) {
+        memcpy(&b4, ((const struct sockaddr_in6 *)b)->sin6_addr.s6_addr + 12, 4);
+    } else {
+        b4 = 0;
+    }
+    if (a4 || b4) return a4 == b4;
+    if (a->ss_family == AF_INET6 && b->ss_family == AF_INET6) {
+        return memcmp(&((const struct sockaddr_in6 *)a)->sin6_addr,
+                      &((const struct sockaddr_in6 *)b)->sin6_addr, sizeof(struct in6_addr)) == 0;
+    }
+    return 0;
+}
+
+/* Send one CreatePermission per peer IP.  Permissions are per-IP on the server,
+ * so a single bad peer must not fail the whole batch (coturn rejects its own
+ * address with 403, which killed a 4-peer batch in the first deployment).
+ * Returns the number of permissions the server accepted; new ones are recorded
+ * in the local table so the refresh loop keeps them alive. */
 static int turn_create_permission(tailrtc_t *rtc, const struct sockaddr_storage *peers,
                                   size_t npeers, int timeout_ms)
 {
-    struct sockaddr_storage batch[4];
-    size_t idx = 0;
-    while (idx < npeers) {
-        size_t count = 0;
-        /* permission applies to IP (port 0), keep the attribute port as-is (server ignores) */
-        while (idx < npeers && count < 4) {
-            batch[count] = peers[idx];
-
-            if (batch[count].ss_family == AF_INET) {
-                ((struct sockaddr_in *)&batch[count])->sin_port = 0;
-            } else if (batch[count].ss_family == AF_INET6) {
-                ((struct sockaddr_in6 *)&batch[count])->sin6_port = 0;
-            }
-            count++;
-            idx++;
+    int ok = 0;
+    uint64_t now = tailrtc_now_ms();
+    for (size_t i = 0; i < npeers; i++) {
+        struct sockaddr_storage p = peers[i];
+        if (p.ss_family == AF_INET) {
+            ((struct sockaddr_in *)&p)->sin_port = 0;
+        } else if (p.ss_family == AF_INET6) {
+            ((struct sockaddr_in6 *)&p)->sin6_port = 0;
+        } else {
+            continue;
+        }
+        if (turn_same_ip(&p, &rtc->turn.server)) {
+            continue; /* server refuses its own address as a peer */
         }
         uint8_t resp[512];
         size_t rlen = 0;
-        if (turn_transact(rtc, TURN_KIND_PERMISSION, batch, count, 0,
-                          resp, sizeof(resp), &rlen, timeout_ms) != 0) {
-            return -1;
+        if (turn_transact(rtc, TURN_KIND_PERMISSION, &p, 1, 0,
+                          resp, sizeof(resp), &rlen, timeout_ms) == 0) {
+            if (!turn_perm_present(rtc, &p)) {
+                (void)turn_perm_add(rtc, &p, now);
+            }
+            ok++;
         }
     }
-    return 0;
+    return ok;
 }
 
 /* ------------------------------------------------------------- public ----- */
@@ -668,9 +701,7 @@ int tailrtc_turn_allocate(tailrtc_t *rtc)
     }
     if (pn > 0) {
         (void)turn_create_permission(rtc, peers, pn, 600);
-        uint64_t now = tailrtc_now_ms();
-        for (size_t i = 0; i < pn; i++) (void)turn_perm_add(rtc, &peers[i], now);
-        rtc->turn.last_perm_ms = now;
+        rtc->turn.last_perm_ms = tailrtc_now_ms();
     }
     return 0;
 }
@@ -770,7 +801,6 @@ void tailrtc_turn_tick(tailrtc_t *rtc, uint64_t now_ms)
         }
         if (pn > 0) {
             (void)turn_create_permission(rtc, peers, pn, 300);
-            for (size_t i = 0; i < pn; i++) rtc->turn.perms[i].created_ms = now_ms;
         }
         rtc->turn.last_perm_ms = now_ms;
     }
@@ -786,9 +816,7 @@ int tailrtc_turn_track_peer(tailrtc_t *rtc, const struct sockaddr_storage *peer)
     else if (iponly.ss_family == AF_INET6) ((struct sockaddr_in6 *)&iponly)->sin6_port = 0;
     else return 0;
     if (turn_perm_present(rtc, &iponly)) return 0;
-    if (turn_create_permission(rtc, &iponly, 1, 150) != 0) return 0;
-    (void)turn_perm_add(rtc, &iponly, tailrtc_now_ms());
-    return 1;
+    return turn_create_permission(rtc, &iponly, 1, 150) > 0 ? 1 : 0;
 }
 
 int tailrtc_turn_active(const tailrtc_t *rtc)
